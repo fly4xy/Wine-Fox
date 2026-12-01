@@ -131,5 +131,9 @@
  "Check for updates at start": "Проверять обновления при запуске",
  "Check for updates": "Проверить обновления",
  "Updating… %1%": "Обновление… %1%",
- "Update to %1": "Обновить до %1"
+ "Update to %1": "Обновить до %1",
+ "Project %1: open, build or rebuild it, or switch its engine": "Проект %1: открыть, собрать, пересобрать или сменить движок",
+ "Choose a project for this engine: open, build or rebuild it": "Выбрать проект для этого движка: открыть, собрать или пересобрать",
+ "Choose an Unreal project": "Выберите проект Unreal",
+ "Unreal projects (*.uproject)": "Проекты Unreal (*.uproject)"
 }

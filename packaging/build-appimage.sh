@@ -8,7 +8,7 @@
 # Environment:
 #   WORK       build directory (default: ~/.cache/winefox-appimage)
 #   PY_SERIES  Python version (default: 3.12)
-#   PREFIX_PACK the patch pack for prefixes (default: the newest legacy/work/<version>/prefix-pack)
+#   PREFIX_PACK the patch pack for prefixes (default: the newest prefix-patches/work/<version>/prefix-pack)
 #   UPDATE_BASE where the AppImage and latest.json are downloaded from (default: the site's)
 set -euo pipefail
 
@@ -74,29 +74,29 @@ cp -r "$BUNDLE/data/winefox/components" "$APPDIR/opt/components"
 ls "$APPDIR"/opt/components/*
 
 # the patch pack for prefixes (Tools, Patches): the fixed Windows modules of Wine that
-# legacy/build-pack.sh made (legacy/work/<version>/prefix-pack), or PREFIX_PACK=<that folder>
+# prefix-patches/build-pack.sh made (prefix-patches/work/<version>/prefix-pack), or PREFIX_PACK=<that folder>
 mkdir -p "$APPDIR/opt/patches"
-packs=${PREFIX_PACK:-$(ls -d "$HERE"/legacy/work/*/prefix-pack 2>/dev/null | sort -V | tail -1)}
+packs=${PREFIX_PACK:-$(ls -d "$HERE"/prefix-patches/work/*/prefix-pack 2>/dev/null | sort -V | tail -1 || true)}
 if [ -n "$packs" ] && [ -f "$packs/pack.toml" ]; then
     id=$(sed -n 's/^id = "\(.*\)"/\1/p' "$packs/pack.toml" | head -1)
     echo ">>> bundling the patch pack $id ($packs)"
     cp -r "$packs" "$APPDIR/opt/patches/$id"
     sed -i 's/\r$//' "$APPDIR/opt/patches/$id/files/bin/"*
     chmod 755 "$APPDIR/opt/patches/$id/files/bin/"*
-    # LGPL: the modules' source goes with them (Wine as released plus these patches); legacy/
-    # is kept locally, not in the repository
+    # LGPL: the modules' source goes with them (Wine as released plus these patches, from
+    # prefix-patches/<version>/patches)
     ver=$(basename "$(dirname "$packs")")
-    if [ -d "$HERE/legacy/$ver/patches" ]; then
+    if [ -d "$HERE/prefix-patches/$ver/patches" ]; then
         mkdir -p "$APPDIR/opt/patches/$id/source"
-        cp "$HERE/legacy/$ver/patches/"*.patch "$HERE/legacy/build-pack.sh" "$APPDIR/opt/patches/$id/source/"
+        cp "$HERE/prefix-patches/$ver/patches/"*.patch "$HERE/prefix-patches/build-pack.sh" "$APPDIR/opt/patches/$id/source/"
         printf 'The modules in files/ are Wine %s (https://dl.winehq.org/wine/source/) with these patches,\nbuilt by build-pack.sh. LGPL-2.1-or-later, like Wine.\n' "$ver" \
             > "$APPDIR/opt/patches/$id/source/README"
     else
-        echo "!!! no legacy/$ver/patches: the AppImage would carry the modules without their source (LGPL)" >&2
+        echo "!!! no prefix-patches/$ver/patches: the AppImage would carry the modules without their source (LGPL)" >&2
         exit 1
     fi
 else
-    echo ">>> no patch pack for prefixes (run legacy/build-pack.sh first, or set PREFIX_PACK)"
+    echo ">>> no patch pack for prefixes (run prefix-patches/build-pack.sh first, or set PREFIX_PACK)"
 fi
 
 # scripts Wine Fox runs (fetch-autosdk.sh: the AutoSDK download in Wine & components)

@@ -199,7 +199,7 @@ Panel {
     }
     FormRow {
         label: qsTr("Executable")
-        hint: qsTr("An .exe, .msi, .bat or .lnk. A Windows path (C:\\...) or a Unix path.")
+        hint: qsTr("An .exe, .msi, .bat or .lnk, or an Unreal project (.uproject): Run opens the project window. A Windows path (C:\\...) or a Unix path.")
         FoxField { id: exe; Layout.fillWidth: true; monospace: true }
         FoxButton { text: qsTr("Browse"); onClicked: exeDialog.open() }
         FoxButton {
@@ -416,7 +416,7 @@ Panel {
     FileDialog {
         id: exeDialog
         title: qsTr("Choose the executable")
-        nameFilters: [qsTr("Windows programs (*.exe *.msi *.bat *.cmd *.lnk *.EXE *.MSI)"), qsTr("All files (*)")]
+        nameFilters: [qsTr("Windows programs and Unreal projects (*.exe *.msi *.bat *.cmd *.lnk *.uproject *.EXE *.MSI)"), qsTr("All files (*)")]
         currentFolder: backend.fileUrl(backend.driveC(prefix.value()))
         onAccepted: {
             exe.text = backend.localPath(selectedFile.toString())

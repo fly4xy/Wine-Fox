@@ -1,0 +1,286 @@
+diff --git a/dlls/user32/clipboard.c b/dlls/user32/clipboard.c
+index 4a05d40..e8b7107 100644
+--- a/dlls/user32/clipboard.c
++++ b/dlls/user32/clipboard.c
+@@ -32,6 +32,7 @@
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(clipboard);
++WINE_DECLARE_DEBUG_CHANNEL(dnd);
+ 
+ #define MAX_ATOM_LEN 255
+ 
+@@ -673,6 +674,8 @@ struct data_object
+     HWND target_hwnd; /* the last window the mouse was over */
+     POINT target_pos;
+     DWORD target_effect;
++    DWORD source_effect; /* effects allowed by the drag source */
++    DWORD enter_time;    /* when the current drop target got DragEnter */
+     IDropTarget *drop_target;
+ 
+     struct format_entry *entries_end;
+@@ -1135,12 +1138,36 @@ static HWND window_accepting_files( HWND hwnd )
+     return hwnd;
+ }
+ 
++/* How long after DragEnter a target that does not accept yet is still given the benefit
++ * of the doubt. Applications such as Unreal Engine answer on their next frame. */
++static DWORD dnd_grace_period(void)
++{
++    static DWORD period = ~0u;
++    WCHAR buf[16];
++
++    if (period == ~0u)
++    {
++        period = 1000;
++        if (GetEnvironmentVariableW( L"WINE_DND_GRACE_MS", buf, ARRAY_SIZE(buf) ) && buf[0])
++            period = wcstoul( buf, NULL, 10 );
++    }
++    return period;
++}
++
+ BOOL drag_drop_enter( UINT entries_size, const struct format_entry *entries )
+ {
+     IDataObject *object, *previous;
+ 
+     TRACE( "entries_size %u, entries %p\n", entries_size, entries );
+ 
++    if (TRACE_ON(dnd))
++    {
++        const struct format_entry *iter, *end = (const struct format_entry *)((const char *)entries + entries_size);
++
++        for (iter = entries; iter < end; iter = next_format( (struct format_entry *)iter ))
++            TRACE_(dnd)( "offered format %s, %u bytes\n", debugstr_format( iter->format ), iter->size );
++    }
++
+     if (FAILED(data_object_create( entries_size, entries, &object ))) return FALSE;
+ 
+     EnterCriticalSection( &clipboard_cs );
+@@ -1179,6 +1206,7 @@ DWORD drag_drop_drag( HWND hwnd, POINT point, DWORD effect )
+ 
+     if (!(object = get_data_object( FALSE ))) return DROPEFFECT_NONE;
+     object->target_pos = point;
++    object->source_effect = effect;
+     hwnd = window_from_point_dnd( hwnd, object->target_pos );
+ 
+     if (!object->drop_target || object->target_hwnd != hwnd)
+@@ -1199,12 +1227,23 @@ DWORD drag_drop_drag( HWND hwnd, POINT point, DWORD effect )
+         while (!object->drop_target && !!(dropTargetWindow = GetParent( dropTargetWindow )));
+         object->target_hwnd = hwnd;
+ 
++        object->target_effect = DROPEFFECT_NONE;
++        object->enter_time = GetTickCount();
++        TRACE_(dnd)( "window %p, drop target %p (in %p)\n", hwnd, object->drop_target, dropTargetWindow );
++
+         if (object->drop_target)
+         {
+-            DWORD effect_ignore = effect;
++            /* like DragOver, the effect returned by DragEnter tells whether the drop is accepted */
++            DWORD enter_effect = effect;
+             hr = IDropTarget_DragEnter( object->drop_target, &object->IDataObject_iface,
+-                                        MK_LBUTTON, pointl, &effect_ignore );
+-            if (hr == S_OK) TRACE( "the application accepted the drop (effect = %ld)\n", effect_ignore );
++                                        MK_LBUTTON, pointl, &enter_effect );
++            TRACE_(dnd)( "DragEnter %s returned %#lx, effect %#lx -> %#lx\n",
++                         wine_dbgstr_point(&point), hr, effect, enter_effect );
++            if (hr == S_OK)
++            {
++                TRACE( "the application accepted the drop (effect = %ld)\n", enter_effect );
++                object->target_effect = enter_effect & effect;
++            }
+             else
+             {
+                 WARN( "IDropTarget_DragEnter returned %#lx\n", hr );
+@@ -1215,13 +1254,26 @@ DWORD drag_drop_drag( HWND hwnd, POINT point, DWORD effect )
+     }
+     else if (object->drop_target)
+     {
+-        hr = IDropTarget_DragOver( object->drop_target, MK_LBUTTON, pointl, &effect );
+-        if (hr == S_OK) object->target_effect = effect;
++        DWORD over_effect = effect;
++        hr = IDropTarget_DragOver( object->drop_target, MK_LBUTTON, pointl, &over_effect );
++        TRACE_(dnd)( "DragOver %s returned %#lx, effect %#lx -> %#lx\n",
++                     wine_dbgstr_point(&point), hr, effect, over_effect );
++        if (hr == S_OK) object->target_effect = over_effect & effect;
+         else WARN( "IDropTarget_DragOver returned %#lx\n", hr );
+     }
++    if (object->drop_target) effect = object->target_effect;
+ 
+     if (object->drop_target && object->target_effect != DROPEFFECT_NONE)
+         accept = 1;
++    else if (object->drop_target && GetTickCount() - object->enter_time < dnd_grace_period() &&
++             (object->source_effect & DROPEFFECT_COPY))
++    {
++        /* X11 sources only ask again when the mouse moves, and give up on release if the
++         * last answer was negative. Accept for now, drag_drop_drop() asks the target again. */
++        TRACE_(dnd)( "target has not accepted yet, accepting provisionally\n" );
++        accept = 1;
++        effect = DROPEFFECT_COPY;
++    }
+     else
+     {
+         /* fallback search for window able to accept these files. */
+@@ -1240,18 +1292,89 @@ DWORD drag_drop_drag( HWND hwnd, POINT point, DWORD effect )
+     return effect;
+ }
+ 
++static DWORD drop_now( HWND hwnd, struct data_object *object, DWORD effect );
++
++/* the drop handed over to the application after the X11 source has been answered */
++static struct
++{
++    HWND hwnd;
++    struct data_object *object;
++    DWORD effect;
++} pending_drop;
++
++static void CALLBACK deferred_drop_proc( HWND unused, UINT msg, UINT_PTR id, DWORD time )
++{
++    struct data_object *object = pending_drop.object;
++
++    NtUserKillTimer( NULL, id );
++    pending_drop.object = NULL;
++    if (!object) return;
++    TRACE_(dnd)( "running the deferred drop\n" );
++    drop_now( pending_drop.hwnd, object, pending_drop.effect );
++}
++
++/* Applications often show a modal dialog from IDropTarget::Drop (the import dialog of
++ * Substance Designer). On X11 the source waits for XdndFinished, which is sent once
++ * drag_drop_drop() returns, and keeps the pointer grabbed meanwhile: the dialog cannot be
++ * used. So the drop is answered with the effect of the last DragOver and IDropTarget::Drop
++ * runs from the application's message loop. The data was copied at XdndEnter already.
++ * WINE_DND_SYNC_DROP=1 restores the synchronous drop. */
++static BOOL defer_drop(void)
++{
++    WCHAR buf[4];
++    return !GetEnvironmentVariableW( L"WINE_DND_SYNC_DROP", buf, ARRAY_SIZE(buf) ) || buf[0] != '1';
++}
++
+ DWORD drag_drop_drop( HWND hwnd )
+ {
+     DWORD effect;
+-    int accept = 0; /* Assume we're not accepting */
+     struct data_object *object;
+-    BOOL drop_file = TRUE;
+ 
+     TRACE( "hwnd %p\n", hwnd );
+ 
+     if (!(object = get_data_object( TRUE ))) return DROPEFFECT_NONE;
+     effect = object->target_effect;
+ 
++    /* Windows keeps calling DragOver while the mouse does not move, X11 sources only
++     * send positions on motion. Applications that answer DragEnter/DragOver late (Unreal
++     * Engine processes them on its next frame) need one more chance before the drop. */
++    if (object->drop_target)
++    {
++        POINTL pointl = {object->target_pos.x, object->target_pos.y};
++        DWORD over_effect = object->source_effect;
++        HRESULT hr = IDropTarget_DragOver( object->drop_target, MK_LBUTTON, pointl, &over_effect );
++
++        TRACE_(dnd)( "DragOver before drop returned %#lx, effect %#lx -> %#lx\n",
++                     hr, object->source_effect, over_effect );
++        if (hr == S_OK) effect = object->target_effect = over_effect & object->source_effect;
++    }
++
++    if (object->drop_target && effect != DROPEFFECT_NONE && defer_drop())
++    {
++        if (pending_drop.object)
++        {
++            /* a previous drop has not run yet: it is out of date now (releasing calls DragLeave) */
++            IDataObject_Release( &pending_drop.object->IDataObject_iface );
++        }
++        pending_drop.hwnd = hwnd;
++        pending_drop.object = object;
++        pending_drop.effect = effect;
++        if (SetTimer( NULL, 0, 0, deferred_drop_proc ))
++        {
++            TRACE_(dnd)( "drop deferred, effect %#lx\n", effect );
++            return effect;
++        }
++        pending_drop.object = NULL;
++    }
++    return drop_now( hwnd, object, effect );
++}
++
++/* Calls IDropTarget::Drop, or posts WM_DROPFILES; releases object. */
++static DWORD drop_now( HWND hwnd, struct data_object *object, DWORD effect )
++{
++    int accept = 0; /* Assume we're not accepting */
++    BOOL drop_file = TRUE;
++
+     /* Notify OLE of Drop */
+     if (object->drop_target && effect != DROPEFFECT_NONE)
+     {
+@@ -1260,6 +1383,7 @@ DWORD drag_drop_drop( HWND hwnd )
+ 
+         hr = IDropTarget_Drop( object->drop_target, &object->IDataObject_iface,
+                                MK_LBUTTON, pointl, &effect );
++        TRACE_(dnd)( "Drop at %ld,%ld returned %#lx, effect %#lx\n", pointl.x, pointl.y, hr, effect );
+         if (hr == S_OK)
+         {
+             if (effect != DROPEFFECT_NONE)
+@@ -1319,6 +1443,8 @@ DWORD drag_drop_drop( HWND hwnd )
+ 
+     TRACE("effectRequested(0x%lx) accept(%d) performed(0x%lx) at x(%ld),y(%ld)\n",
+           object->target_effect, accept, effect, object->target_pos.x, object->target_pos.y);
++    TRACE_(dnd)( "drop %s, effect %#lx, WM_DROPFILES %s\n", accept ? "accepted" : "refused",
++                 accept ? effect : 0, drop_file && accept ? "sent" : "not sent" );
+ 
+     if (!accept) effect = DROPEFFECT_NONE;
+     IDataObject_Release( &object->IDataObject_iface );
+diff --git a/dlls/user32/win.c b/dlls/user32/win.c
+index bcf88ee..d91d20d 100644
+--- a/dlls/user32/win.c
++++ b/dlls/user32/win.c
+@@ -693,12 +693,49 @@ BOOL WINAPI GetClientRect( HWND hwnd, RECT *rect )
+ }
+ 
+ 
++/* escape of the X11 driver, see dlls/winex11.drv/x11drv.h */
++#define X11DRV_ESCAPE 6789
++#define X11DRV_QUERY_POINTER_WINDOW 4
++
++struct x11drv_escape_query_pointer_window
++{
++    int   code;
++    POINT pos;
++    BOOL  over_wine;
++};
++
++/* Ask the host whether the window under the mouse cursor is one of ours. Only the
++ * cursor position can be checked; for other points, or with another driver, assume so. */
++static BOOL host_pointer_over_wine( POINT pt )
++{
++    static HDC hdc;
++    struct x11drv_escape_query_pointer_window query = {.code = X11DRV_QUERY_POINTER_WINDOW};
++    POINT cursor;
++
++    if (!GetCursorPos( &cursor ) || cursor.x != pt.x || cursor.y != pt.y) return TRUE;
++    if (!hdc)
++    {
++        HDC dc = CreateDCW( L"DISPLAY", NULL, NULL, NULL );
++        if (InterlockedCompareExchangePointer( (void **)&hdc, dc, NULL )) DeleteDC( dc );
++    }
++    if (ExtEscape( hdc, X11DRV_ESCAPE, sizeof(query), (const char *)&query, sizeof(query), (char *)&query ) <= 0)
++        return TRUE;
++    if (query.pos.x != pt.x || query.pos.y != pt.y) return TRUE;  /* the cursor has moved meanwhile */
++    TRACE( "%s: %s\n", wine_dbgstr_point( &pt ), query.over_wine ? "over a Wine window" : "over another application" );
++    return query.over_wine;
++}
++
+ /*******************************************************************
+  *           WindowFromPoint (USER32.@)
+  */
+ HWND WINAPI WindowFromPoint( POINT pt )
+ {
+-    return NtUserWindowFromPoint( pt.x, pt.y );
++    HWND hwnd = NtUserWindowFromPoint( pt.x, pt.y );
++
++    /* the server only knows Wine windows; when another application of the host
++     * covers ours at the cursor position, there is no window of ours there */
++    if (hwnd && !host_pointer_over_wine( pt )) return 0;
++    return hwnd;
+ }
+ 
+ 

@@ -27,7 +27,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import __version__, components, discover, focus, launch, usage, log, lutris, paths, recipes, servers, wine
+from . import __version__, components, discover, focus, launch, usage, log, lutris, paths, recipes, servers, unreal, wine
 from .config import App, Prefix, Store
 
 
@@ -40,6 +40,12 @@ def cmd_run(args, store: Store) -> int:
     if not app:
         print(f"no such application: {args.app}", file=sys.stderr)
         return 2
+    # a project (.uproject added as the application) opens its window, as from the file manager
+    kind, project = unreal.app_kind(store, app)
+    if kind == "project":
+        usage.record(app.id)
+        from .gui.app import run_gui
+        return run_gui(store, open_file=str(project))
     # files to open go to the program even if it runs: it hands them over to itself
     if not args.args and launch.show_running(store, app) is not None:
         return 0

@@ -8,7 +8,7 @@ venv/
 
 # the patches of the patch pack for prefixes and its build: kept locally (the AppImage carries
 # their source with the modules)
-legacy/
+prefix-patches/work/
 
 # AppImage builds
 dist/

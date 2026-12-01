@@ -82,9 +82,11 @@ Only one Wine Fox runs at a time: starting it again shows the window that is alr
   in the desktop's terminal (Konsole, GNOME Terminal, kitty, Alacritty, WezTerm, foot, Tabby, …)
   with colours and emoji, or in Wine's own console window.
 - **Unreal Engine projects.** Opening a `.uproject` lets you choose the engine (any application
-  that is an `UnrealEditor.exe` without a project in its arguments), open the project, build or
-  rebuild its editor target (the project files are generated first), or write the engine into
-  the project's `EngineAssociation`.
+  that is an `UnrealEditor.exe`; one with a project in its arguments stands for its engine too),
+  open the project, build or rebuild its editor target (the project files are generated first),
+  or write the engine into the project's `EngineAssociation`. The same window opens from the
+  list: an `UnrealEditor.exe` application has a hammer button left of Run (its project, or one
+  you choose for that engine), and a `.uproject` added as an application opens it with Run.
   Before any program of a prefix with an engine starts (the editor, a build, UnrealGameSync), the prefix gets the root certificates NuGet trusts (from
   the engine's .NET SDK) that Linux CA lists no longer have: without them UnrealBuildTool's
   restore fails on older packages with NU3018 / NU3028 / NU3037.
@@ -206,6 +208,7 @@ administrator command line, explorer.exe for the Linux file manager) need mingw-
 | `wine.py`, `components.py` | Wine builds; DXVK / VKD3D-Proton / DXVK-NVAPI and downloads |
 | `discover.py`, `icons.py`, `desktop.py`, `lutris.py` | installed programs, icons, menu and autostart entries, Lutris |
 | `unreal.py`, `ide.py` | `.uproject`: engines, open, build, EngineAssociation; VS Code files for Linux |
+| `patches.py`, `prefix-patches/` | the patch pack for prefixes (Tools, Patches): fixes to Windows modules of Wine, built into the AppImage; not part of Wine-Fx builds |
 | `nugetroots.py` | NuGet's root certificates in prefixes of Unreal Engine |
 | `filemanager.py`, `packaging/helpers/` | explorer.exe that opens places in the Linux file manager; elevate.exe |
 | `usage.py` | how often applications run (the tray menu) |

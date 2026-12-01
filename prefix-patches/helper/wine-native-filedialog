@@ -1,0 +1,369 @@
+#!/usr/bin/env python3
+# wine-native-filedialog: shows the desktop's native file chooser for Wine's comdlg32.
+#
+# Called by the patched comdlg32.dll. Backends, in order: xdg-desktop-portal (via PyGObject),
+# kdialog, zenity. Force one with WINE_NATIVE_FILEDIALOG_BACKEND=portal|kdialog|zenity.
+#
+# Exit codes: 0 = selection written to --output, 1 = cancelled, 2 = no usable backend / error
+# (comdlg32 then falls back to Wine's own dialog).
+#
+# Output file (UTF-8), one entry per line:
+#   filter <0-based index>
+#   path <absolute unix path>
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.parse
+
+EXIT_OK, EXIT_CANCEL, EXIT_UNAVAILABLE = 0, 1, 2
+
+
+class Unavailable(Exception):
+    pass
+
+
+def debug(msg):
+    if os.environ.get("WINE_NATIVE_FILEDIALOG_DEBUG"):
+        print("wine-native-filedialog: " + msg, file=sys.stderr)
+
+
+def patterns(spec):
+    """'*.png;*.jpg' -> ['*.png', '*.jpg']"""
+    return [p.strip() for p in spec.replace(",", ";").replace(" ", ";").split(";") if p.strip()]
+
+
+def filter_name(name, spec):
+    """Drop a trailing ' (*.png;*.jpg)' from the name, native dialogs show the patterns themselves."""
+    m = re.match(r"^(.*?)\s*\(([^()]*)\)\s*$", name)
+    if m and m.group(1) and set(patterns(m.group(2))) == set(patterns(spec)):
+        return m.group(1)
+    return name
+
+
+def initial_path(args):
+    if args.name and args.dir:
+        return os.path.join(args.dir, args.name)
+    return args.name or args.dir or ""
+
+
+# ---------------------------------------------------------------- portal
+
+def run_portal(args):
+    try:
+        import gi
+        gi.require_version("Gio", "2.0")
+        gi.require_version("GLib", "2.0")
+        from gi.repository import Gio, GLib
+    except (ImportError, ValueError) as e:
+        raise Unavailable("PyGObject not available: %s" % e)
+
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    except GLib.Error as e:
+        raise Unavailable("no session bus: %s" % e.message)
+
+    token = "wine%d" % os.getpid()
+    sender = bus.get_unique_name()[1:].replace(".", "_")
+    request_path = "/org/freedesktop/portal/desktop/request/%s/%s" % (sender, token)
+
+    opts = {"handle_token": GLib.Variant("s", token), "modal": GLib.Variant("b", True)}
+    if args.multiple:
+        opts["multiple"] = GLib.Variant("b", True)
+    if args.mode == "dir":
+        opts["directory"] = GLib.Variant("b", True)
+    if args.filters and args.mode != "dir":
+        flist = [(name, [(0, p) for p in patterns(spec)]) for name, spec in args.filters]
+        opts["filters"] = GLib.Variant("a(sa(us))", flist)
+        idx = min(max(args.filter_index, 0), len(flist) - 1)
+        opts["current_filter"] = GLib.Variant("(sa(us))", flist[idx])
+    if args.dir:
+        opts["current_folder"] = GLib.Variant("ay", os.fsencode(args.dir) + b"\0")
+    if args.mode == "save" and args.name:
+        opts["current_name"] = GLib.Variant("s", args.name)
+
+    result = {}
+    loop = GLib.MainLoop()
+
+    def on_response(_conn, _sender, _path, _iface, _signal, params):
+        code, results = params.unpack()
+        result["code"] = code
+        result["results"] = results
+        loop.quit()
+
+    sub = bus.signal_subscribe("org.freedesktop.portal.Desktop", "org.freedesktop.portal.Request",
+                               "Response", request_path, None, Gio.DBusSignalFlags.NO_MATCH_RULE,
+                               on_response)
+    # NO_MATCH_RULE avoids a race but then we must add the rule ourselves.
+    bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch",
+                  GLib.Variant("(s)", ("type='signal',interface='org.freedesktop.portal.Request',"
+                                       "member='Response',path='%s'" % request_path,)),
+                  None, Gio.DBusCallFlags.NONE, -1, None)
+
+    method = "SaveFile" if args.mode == "save" else "OpenFile"
+    parent = "x11:%x" % args.parent if args.parent else ""
+    try:
+        bus.call_sync("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+                      "org.freedesktop.portal.FileChooser", method,
+                      GLib.Variant("(ssa{sv})", (parent, args.title, opts)),
+                      GLib.VariantType("(o)"), Gio.DBusCallFlags.NONE, -1, None)
+    except GLib.Error as e:
+        bus.signal_unsubscribe(sub)
+        raise Unavailable("portal call failed: %s" % e.message)
+
+    loop.run()
+    bus.signal_unsubscribe(sub)
+
+    if result.get("code") != 0:
+        return None, None
+    res = result["results"]
+    paths = []
+    for uri in res.get("uris", []):
+        parsed = urllib.parse.urlparse(uri)
+        if parsed.scheme != "file":
+            debug("ignoring non-local uri " + uri)
+            continue
+        paths.append(urllib.parse.unquote(parsed.path))
+    if not paths:
+        return None, None
+
+    filter_index = args.filter_index
+    if "current_filter" in res and args.filters:
+        name = res["current_filter"][0]
+        for i, (fname, _spec) in enumerate(args.filters):
+            if fname == name:
+                filter_index = i
+                break
+    return paths, filter_index
+
+
+# ---------------------------------------------------------------- kdialog
+
+def run_kdialog(args):
+    exe = shutil.which("kdialog")
+    if not exe:
+        raise Unavailable("kdialog not found")
+
+    cmd = [exe]
+    if args.title:
+        cmd += ["--title", args.title]
+    if args.parent:
+        cmd += ["--attach", str(args.parent)]
+
+    # kdialog preselects the first filter, so put the requested one first.
+    order = list(range(len(args.filters)))
+    if args.filters:
+        idx = min(max(args.filter_index, 0), len(order) - 1)
+        order.insert(0, order.pop(idx))
+    kfilter = "\n".join("%s (%s)" % (args.filters[i][0], " ".join(patterns(args.filters[i][1])))
+                        for i in order)
+
+    if args.mode == "dir":
+        cmd += ["--getexistingdirectory", args.dir or os.path.expanduser("~")]
+    elif args.mode == "save":
+        cmd += ["--getsavefilename", initial_path(args) or os.path.expanduser("~")]
+        if kfilter:
+            cmd.append(kfilter)
+    else:
+        if args.multiple:
+            cmd += ["--multiple", "--separate-output"]
+        cmd += ["--getopenfilename", args.dir or os.path.expanduser("~")]
+        if kfilter:
+            cmd.append(kfilter)
+
+    debug("running %r" % cmd)
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE)
+    if proc.returncode == 1 or proc.returncode < 0:  # cancelled, or the dialog was killed
+        return None, None
+    if proc.returncode != 0:
+        raise Unavailable("kdialog failed with %d" % proc.returncode)
+    paths = [p for p in os.fsdecode(proc.stdout).split("\n") if p]
+    return (paths or None), args.filter_index
+
+
+# ---------------------------------------------------------------- zenity
+
+def run_zenity(args):
+    exe = shutil.which("zenity")
+    if not exe:
+        raise Unavailable("zenity not found")
+
+    cmd = [exe, "--file-selection", "--separator=\n"]
+    if args.title:
+        cmd.append("--title=" + args.title)
+    if args.mode == "save":
+        cmd.append("--save")
+    elif args.mode == "dir":
+        cmd.append("--directory")
+    if args.multiple:
+        cmd.append("--multiple")
+    start = initial_path(args)
+    if start:
+        if args.mode != "save" and os.path.isdir(start) and not start.endswith("/"):
+            start += "/"
+        cmd.append("--filename=" + start)
+    if args.mode != "dir":
+        order = list(range(len(args.filters)))
+        if args.filters:
+            idx = min(max(args.filter_index, 0), len(order) - 1)
+            order.insert(0, order.pop(idx))
+        for i in order:
+            name, spec = args.filters[i]
+            cmd.append("--file-filter=%s | %s" % (name.replace("|", "/"), " ".join(patterns(spec))))
+
+    debug("running %r" % cmd)
+    env = dict(os.environ)
+    if args.parent:
+        env["WINDOWID"] = str(args.parent)
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+    if proc.returncode == 1 or proc.returncode < 0:  # cancelled, or the dialog was killed
+        return None, None
+    if proc.returncode != 0:
+        raise Unavailable("zenity failed with %d" % proc.returncode)
+    paths = [p for p in os.fsdecode(proc.stdout).split("\n") if p]
+    return (paths or None), args.filter_index
+
+
+BACKENDS = {"portal": run_portal, "kdialog": run_kdialog, "zenity": run_zenity}
+
+
+# ---------------------------------------------------------------- focus
+
+def activate_window(xid):
+    """Ask the window manager to activate an X11 window.
+
+    Sent with source indication 2 (pager), which window managers honour even when
+    focus stealing prevention would turn down a request from the application itself.
+    """
+    import ctypes
+    import ctypes.util
+
+    if not os.environ.get("DISPLAY"):
+        return False
+    try:
+        xlib = ctypes.cdll.LoadLibrary(ctypes.util.find_library("X11") or "libX11.so.6")
+    except OSError as e:
+        debug("cannot load libX11: %s" % e)
+        return False
+
+    c_ulong, c_long, c_int, c_void_p = ctypes.c_ulong, ctypes.c_long, ctypes.c_int, ctypes.c_void_p
+
+    class XClientMessageEvent(ctypes.Structure):
+        _fields_ = [("type", c_int), ("serial", c_ulong), ("send_event", c_int),
+                    ("display", c_void_p), ("window", c_ulong), ("message_type", c_ulong),
+                    ("format", c_int), ("data", c_long * 5)]
+
+    class XEvent(ctypes.Union):
+        _fields_ = [("xclient", XClientMessageEvent), ("pad", c_long * 24)]
+
+    xlib.XOpenDisplay.restype = c_void_p
+    xlib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    xlib.XDefaultRootWindow.restype = c_ulong
+    xlib.XDefaultRootWindow.argtypes = [c_void_p]
+    xlib.XInternAtom.restype = c_ulong
+    xlib.XInternAtom.argtypes = [c_void_p, ctypes.c_char_p, c_int]
+    xlib.XSendEvent.argtypes = [c_void_p, c_ulong, c_int, c_long, ctypes.POINTER(XEvent)]
+    xlib.XFlush.argtypes = [c_void_p]
+    xlib.XCloseDisplay.argtypes = [c_void_p]
+
+    dpy = xlib.XOpenDisplay(None)
+    if not dpy:
+        return False
+    ev = XEvent()
+    ev.xclient.type = 33  # ClientMessage
+    ev.xclient.window = xid
+    ev.xclient.message_type = xlib.XInternAtom(dpy, b"_NET_ACTIVE_WINDOW", 0)
+    ev.xclient.format = 32
+    ev.xclient.data[0] = 2  # source: pager
+    ev.xclient.data[1] = 0  # CurrentTime
+    mask = (1 << 20) | (1 << 19)  # SubstructureRedirectMask | SubstructureNotifyMask
+    xlib.XSendEvent(dpy, xlib.XDefaultRootWindow(dpy), 0, mask, ctypes.byref(ev))
+    xlib.XFlush(dpy)
+    xlib.XCloseDisplay(dpy)
+    debug("requested activation of window 0x%x" % xid)
+    return True
+
+
+def backend_order():
+    forced = os.environ.get("WINE_NATIVE_FILEDIALOG_BACKEND", "").strip().lower()
+    if forced:
+        return [b for b in forced.split(",") if b in BACKENDS]
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").upper()
+    if any(d in desktop for d in ("GNOME", "XFCE", "MATE", "CINNAMON")):
+        return ["portal", "zenity", "kdialog"]
+    return ["portal", "kdialog", "zenity"]
+
+
+SYSTEM_PYTHON = "/usr/bin/python3"
+
+
+def reexec_with_system_python():
+    """PyGObject usually comes with the distribution's Python, not with conda or a venv."""
+    if os.environ.get("WINE_NATIVE_FILEDIALOG_REEXEC") or not os.path.exists(SYSTEM_PYTHON):
+        return
+    if os.path.realpath(sys.executable) == os.path.realpath(SYSTEM_PYTHON) and sys.prefix == sys.base_prefix:
+        return
+    try:
+        import gi  # noqa: F401
+        return
+    except ImportError:
+        pass
+    os.environ["WINE_NATIVE_FILEDIALOG_REEXEC"] = "1"
+    debug("no PyGObject in %s, using %s" % (sys.executable, SYSTEM_PYTHON))
+    os.execv(SYSTEM_PYTHON, [SYSTEM_PYTHON, "-I", os.path.abspath(__file__)] + sys.argv[1:])
+
+
+def main():
+    reexec_with_system_python()
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--mode", choices=("open", "save", "dir"), default="open")
+    ap.add_argument("--multiple", action="store_true")
+    ap.add_argument("--title", default="")
+    ap.add_argument("--dir", default="")
+    ap.add_argument("--name", default="")
+    ap.add_argument("--filter", dest="filters", nargs=2, action="append", default=[],
+                    metavar=("NAME", "PATTERNS"))
+    ap.add_argument("--filter-index", type=int, default=0)
+    ap.add_argument("--parent", type=lambda s: int(s, 0), default=0, help="X11 window id")
+    ap.add_argument("--output")
+    ap.add_argument("--activate", type=lambda s: int(s, 0), metavar="XID",
+                    help="only ask the window manager to activate this X11 window")
+    args = ap.parse_args()
+
+    if args.activate is not None:
+        return EXIT_OK if activate_window(args.activate) else EXIT_UNAVAILABLE
+    if not args.output:
+        ap.error("--output is required")
+
+    args.filters = [(filter_name(name, spec), spec) for name, spec in args.filters]
+    if not args.title:
+        args.title = {"open": "Open", "save": "Save As", "dir": "Select Folder"}[args.mode]
+    if args.dir and not os.path.isdir(args.dir):
+        args.dir = ""
+
+    for name in backend_order():
+        try:
+            paths, filter_index = BACKENDS[name](args)
+        except Unavailable as e:
+            debug("%s: %s" % (name, e))
+            continue
+        except Exception as e:  # never let a backend bug block the application
+            debug("%s crashed: %r" % (name, e))
+            continue
+        debug("%s returned %r" % (name, paths))
+        if not paths:
+            return EXIT_CANCEL
+        with open(args.output, "w", encoding="utf-8") as f:
+            f.write("filter %d\n" % filter_index)
+            for p in paths:
+                f.write("path %s\n" % p)
+        return EXIT_OK
+
+    return EXIT_UNAVAILABLE
+
+
+if __name__ == "__main__":
+    sys.exit(main())

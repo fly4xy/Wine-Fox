@@ -53,6 +53,30 @@ Item {
     // Ctrl+F (Main)
     function focusSearch() { search.forceActiveFocus(); search.selectAll() }
 
+    // an Unreal Editor's project window, as for a .uproject opened from the file manager: its
+    // project, or one chosen here for an editor without one
+    function projectWindow(app) {
+        if (app.projectPath) {
+            backend.openProjectWindow(app.id, "")
+        } else {
+            projectDialog.app = app
+            projectDialog.open()
+        }
+    }
+    function projectTip(app) {
+        return app.projectPath
+            ? qsTr("Project %1: open, build or rebuild it, or switch its engine").arg(app.projectPath.split("/").pop().replace(/\.uproject$/i, ""))
+            : qsTr("Choose a project for this engine: open, build or rebuild it")
+    }
+
+    FileDialog {
+        id: projectDialog
+        property var app: null
+        title: qsTr("Choose an Unreal project")
+        nameFilters: [qsTr("Unreal projects (*.uproject)")]
+        onAccepted: backend.openProjectWindow(app.id, backend.localPath(selectedFile.toString()))
+    }
+
     // a click on the row of a running application asks before a second copy
     function start(app) {
         if (app.running) {
@@ -267,11 +291,22 @@ Item {
                             text: qsTr("running")
                         }
                         FoxButton {
+                            id: tileMore
                             visible: tileHover.hovered
                             anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 6
                             text: "⋯"; kind: "flat"
                             implicitWidth: implicitHeight
                             onClicked: page.editApp(tile.modelData)
+                        }
+                        FoxButton {
+                            visible: tileHover.hovered && tile.modelData.unreal === "editor"
+                            anchors.right: tileMore.left; anchors.top: parent.top; anchors.topMargin: 6; anchors.rightMargin: 2
+                            glyph: "hammer"; kind: "flat"
+                            implicitWidth: implicitHeight
+                            ToolTip.visible: hovered
+                            ToolTip.delay: 500
+                            ToolTip.text: page.projectTip(tile.modelData)
+                            onClicked: page.projectWindow(tile.modelData)
                         }
                         FoxButton {
                             readonly property bool running: tile.modelData.running === true
@@ -410,6 +445,17 @@ Item {
                             StatusDot {
                                 visible: row.modelData.running === true
                                 text: qsTr("running")
+                            }
+                            // an Unreal Editor: its project's window (open, build, rebuild)
+                            FoxButton {
+                                visible: row.modelData.unreal === "editor"
+                                glyph: "hammer"
+                                kind: "flat"
+                                implicitWidth: implicitHeight
+                                ToolTip.visible: hovered
+                                ToolTip.delay: 500
+                                ToolTip.text: page.projectTip(row.modelData)
+                                onClicked: page.projectWindow(row.modelData)
                             }
                             FoxButton {
                                 readonly property bool running: row.modelData.running === true

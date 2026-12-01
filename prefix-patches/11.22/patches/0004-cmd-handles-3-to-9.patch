@@ -1,0 +1,169 @@
+diff --git a/programs/cmd/wcmdmain.c b/programs/cmd/wcmdmain.c
+index 2948532..8f7421a 100644
+--- a/programs/cmd/wcmdmain.c
++++ b/programs/cmd/wcmdmain.c
+@@ -2243,32 +2243,59 @@ BOOL WCMD_split_command_get_positional_argument(struct split_command *split_comm
+ 
+ static DWORD std_index[3] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
+ 
+-static void pop_std_redirections(HANDLE saved[3])
++/* Handles 0-2 are the standard handles. As in native cmd, handles 3-9 only live inside
++ * cmd: they can be redirected and duplicated, e.g. the lock in Unreal Engine's Build.bat:
++ * "9>&2 2>nul (call :sub 9>lockfile)" with "2>&9" inside, but they are not passed on to
++ * child processes. */
++#define CMD_FD_COUNT 10
++static HANDLE extra_fds[CMD_FD_COUNT];
++
++static HANDLE get_fd_handle(unsigned int fd)
++{
++    return fd < ARRAY_SIZE(std_index) ? GetStdHandle(std_index[fd]) : extra_fds[fd];
++}
++
++static void set_fd_handle(unsigned int fd, HANDLE h)
++{
++    if (fd >= ARRAY_SIZE(std_index))
++        extra_fds[fd] = h;
++    else
++    {
++        if (std_index[fd] == STD_OUTPUT_HANDLE) WCMD_output_flush();
++        SetStdHandle(std_index[fd], h);
++    }
++}
++
++static void pop_std_redirections(HANDLE saved[CMD_FD_COUNT])
+ {
++    DWORD error = GetLastError();
+     unsigned int i;
+ 
+     /* Restore old handles */
+-    for (i = 0; i < 3; i++)
++    for (i = 0; i < CMD_FD_COUNT; i++)
+     {
+-        if (saved[i] != GetStdHandle(std_index[i]))
++        HANDLE h = get_fd_handle(i);
++
++        if (saved[i] != h)
+         {
+-            if (std_index[i] == STD_OUTPUT_HANDLE)
++            if (i < ARRAY_SIZE(std_index) && std_index[i] == STD_OUTPUT_HANDLE)
+                 WCMD_output_flush();
+-            CloseHandle(GetStdHandle(std_index[i]));
+-            SetStdHandle(std_index[i], saved[i]);
++            if (h && h != INVALID_HANDLE_VALUE) CloseHandle(h);
++            set_fd_handle(i, saved[i]);
+         }
+     }
++    SetLastError(error);
+ }
+ 
+-static BOOL push_std_redirections(CMD_REDIRECTION *redir, HANDLE saved[3])
++static BOOL push_std_redirections(CMD_REDIRECTION *redir, HANDLE saved[CMD_FD_COUNT])
+ {
+     static SECURITY_ATTRIBUTES sa = {.nLength = sizeof(sa), .lpSecurityDescriptor = NULL, .bInheritHandle = TRUE};
+     WCHAR expanded_filename[MAXSTRING];
+-    HANDLE h;
++    HANDLE h, src;
+     unsigned int i;
+ 
+-    for (i = 0; i < ARRAY_SIZE(std_index); i++)
+-        saved[i] = GetStdHandle(std_index[i]);
++    for (i = 0; i < CMD_FD_COUNT; i++)
++        saved[i] = get_fd_handle(i);
+     for (; redir; redir = redir->next)
+     {
+         CMD_REDIRECTION *next;
+@@ -2287,7 +2314,7 @@ static BOOL push_std_redirections(CMD_REDIRECTION *redir, HANDLE saved[3])
+             if (h == INVALID_HANDLE_VALUE)
+             {
+                 WARN("Failed to open (%s)\n", wine_dbgstr_w(expanded_filename));
+-                return FALSE;
++                goto failed;
+             }
+             TRACE("Open (%s) => %p\n", wine_dbgstr_w(expanded_filename), h);
+             break;
+@@ -2302,7 +2329,7 @@ static BOOL push_std_redirections(CMD_REDIRECTION *redir, HANDLE saved[3])
+                 if (h == INVALID_HANDLE_VALUE)
+                 {
+                     WARN("Failed to open (%s)\n", wine_dbgstr_w(expanded_filename));
+-                    return FALSE;
++                    goto failed;
+                 }
+                 TRACE("Open %u (%s) => %p\n", redir->fd, wine_dbgstr_w(expanded_filename), h);
+                 if (SetFilePointer(h, 0, NULL, FILE_END) == INVALID_SET_FILE_POINTER)
+@@ -2310,31 +2337,31 @@ static BOOL push_std_redirections(CMD_REDIRECTION *redir, HANDLE saved[3])
+             }
+             break;
+         case REDIR_WRITE_CLONE:
+-            if (redir->clone > 2 || redir->clone == redir->fd)
++            src = redir->clone < CMD_FD_COUNT ? get_fd_handle(redir->clone) : NULL;
++            if (redir->clone == redir->fd || !src || src == INVALID_HANDLE_VALUE)
+             {
+                 WARN("Can't duplicate %d from %d\n", redir->fd, redir->clone);
+-                return FALSE;
++                SetLastError(ERROR_INVALID_HANDLE);
++                goto failed;
+             }
+-            if (!DuplicateHandle(GetCurrentProcess(),
+-                                 GetStdHandle(std_index[redir->clone]),
+-                                 GetCurrentProcess(),
+-                                 &h,
+-                                 0, TRUE, DUPLICATE_SAME_ACCESS))
++            if (!DuplicateHandle(GetCurrentProcess(), src, GetCurrentProcess(),
++                                 &h, 0, TRUE, DUPLICATE_SAME_ACCESS))
+             {
+                 WARN("Duplicating handle failed with gle %ld\n", GetLastError());
+-                return FALSE;
++                goto failed;
+             }
+             break;
+         }
+-        if (redir->fd > 2)
+-            CloseHandle(h);
+-        else
+-        {
+-            if (std_index[redir->fd] == STD_OUTPUT_HANDLE) WCMD_output_flush();
+-            SetStdHandle(std_index[redir->fd], h);
+-        }
++        TRACE("Handle %u => %p\n", redir->fd, h);
++        set_fd_handle(redir->fd, h);
+     }
+     return TRUE;
++
++failed:
++    /* report while the redirections are still in place, "2>nul" hides the error */
++    WCMD_print_error();
++    pop_std_redirections(saved);
++    return FALSE;
+ }
+ 
+ RETURN_CODE WCMD_run_builtin_command(int cmd_index, WCHAR *cmd)
+@@ -4658,11 +4685,10 @@ static RETURN_CODE spawn_pipe_sub_command(CMD_NODE *node, HANDLE *child)
+             }
+             else
+             {
+-                HANDLE saved[3];
++                HANDLE saved[CMD_FD_COUNT];
+ 
+                 if (!push_std_redirections(node->redirects, saved))
+                 {
+-                    WCMD_print_error();
+                     return ERROR_INVALID_FUNCTION;
+                 }
+ 
+@@ -4758,7 +4784,7 @@ static RETURN_CODE handle_pipe_command(CMD_NODE *node)
+ 
+ static RETURN_CODE node_execute_with_echo(CMD_NODE *node, BOOL with_echo)
+ {
+-    HANDLE saved[3];
++    HANDLE saved[CMD_FD_COUNT];
+     RETURN_CODE return_code;
+     int test;
+ 
+@@ -4778,7 +4804,6 @@ static RETURN_CODE node_execute_with_echo(CMD_NODE *node, BOOL with_echo)
+     }
+     if (!push_std_redirections(node->redirects, saved))
+     {
+-        WCMD_print_error();
+         return_code = ERROR_INVALID_FUNCTION;
+     }
+     else switch (node->op)

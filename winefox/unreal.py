@@ -6,6 +6,7 @@ import dataclasses
 import json
 import logging
 import re
+import shlex
 import subprocess
 import uuid
 from dataclasses import dataclass
@@ -107,23 +108,69 @@ def _same_path(a: str, b: str) -> bool:
     return norm(a) == norm(b)
 
 
+def _project_arg(args: str) -> str:
+    """The .uproject among an application's arguments (as Wine Fox splits them), or ""."""
+    try:
+        words = shlex.split(args)
+    except ValueError:
+        words = args.split()
+    return next((w for w in words if w.lower().endswith(".uproject")), "")
+
+
+def app_kind(store: Store, app: App) -> tuple[str, Path | None]:
+    """What an application is to Unreal: "project" (a .uproject added as the application),
+    "editor" (an Unreal Editor; with the project from its arguments, or None), or ""."""
+    prefix = store.prefixes.get(app.prefix)
+    if app.exe.lower().endswith(".uproject"):
+        return "project", launch.to_unix(paths.expand(prefix.path), app.exe) if prefix else Path(app.exe)
+    if app.exe.replace("\\", "/").rsplit("/", 1)[-1].lower() not in EDITORS:
+        return "", None
+    project = _project_arg(app.args)
+    return "editor", (launch.to_unix(paths.expand(prefix.path), project) if project and prefix else None)
+
+
 def engines(store: Store) -> list[Engine]:
-    """The applications that are an Unreal Editor without a project in their arguments."""
-    found = []
-    for app in sorted(store.apps.values(), key=lambda a: a.name.lower()):
+    """The applications that are an Unreal Editor. One with a project in its arguments stands for
+    its engine (without that project) when no application runs the engine by itself in that
+    prefix: added as "UE 5.8 with my project", the engine is still there to build others."""
+    found, seen = [], set()
+    apps = sorted(store.apps.values(), key=lambda a: a.name.lower())
+    # the engines by themselves first: they are the ones a project with the same engine gets
+    for app in sorted(apps, key=lambda a: bool(_project_arg(a.args))):
         name = app.exe.replace("\\", "/").rsplit("/", 1)[-1].lower()
         prefix = store.prefixes.get(app.prefix)
-        if name not in EDITORS or ".uproject" in app.args.lower() or not prefix:
+        if name not in EDITORS or not prefix:
             continue
         prefix_path = paths.expand(prefix.path)
         exe = launch.to_unix(prefix_path, app.exe)
         root = exe.parents[3] if len(exe.parents) > 3 else exe.parent     # Engine/Binaries/Win64/x.exe
+        if (root, prefix.id) in seen:
+            continue
+        seen.add((root, prefix.id))
+        project = _project_arg(app.args)
+        if project:
+            # its own options stay (-vulkan...), the project the window opens comes in its place
+            try:
+                rest = [w for w in shlex.split(app.args) if w != project]
+            except ValueError:
+                rest = [w for w in app.args.split() if w != project]
+            app = dataclasses.replace(app, args=shlex.join(rest))
         windows_root = launch.to_windows(prefix_path, root)
         registered = next((k for k, v in _reg_strings(prefix_path / "user.reg", _BUILDS_KEY).items()
                            if _same_path(v, windows_root)), "") or _registered.get(root, "")
         found.append(Engine(app, prefix, root, _version(root),
                             (root / "Engine/Build/InstalledBuild.txt").is_file(), registered))
-    return found
+    return sorted(found, key=lambda e: e.app.name.lower())
+
+
+def engine_of(store: Store, app: App) -> Engine | None:
+    """The engine an Unreal Editor application runs (the one engines() lists for its folder)."""
+    prefix = store.prefixes.get(app.prefix)
+    if not prefix:
+        return None
+    exe = launch.to_unix(paths.expand(prefix.path), app.exe)
+    root = exe.parents[3] if len(exe.parents) > 3 else exe.parent
+    return next((e for e in engines(store) if e.root == root and e.prefix.id == prefix.id), None)
 
 
 # ------------------------------------------------------------------ projects

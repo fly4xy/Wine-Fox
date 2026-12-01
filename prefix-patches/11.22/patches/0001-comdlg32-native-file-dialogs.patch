@@ -1,0 +1,914 @@
+diff --git a/dlls/comdlg32/Makefile.in b/dlls/comdlg32/Makefile.in
+index 4de12ae..93c3a69 100644
+--- a/dlls/comdlg32/Makefile.in
++++ b/dlls/comdlg32/Makefile.in
+@@ -18,6 +18,7 @@ SOURCES = \
+ 	finddlg.c \
+ 	fontdlg.c \
+ 	itemdlg.c \
++	nativedlg.c \
+ 	pd32_collate.svg \
+ 	pd32_landscape.svg \
+ 	pd32_nocollate.svg \
+diff --git a/dlls/comdlg32/cdlg.h b/dlls/comdlg32/cdlg.h
+index 79c951d..3455ade 100644
+--- a/dlls/comdlg32/cdlg.h
++++ b/dlls/comdlg32/cdlg.h
+@@ -186,4 +186,37 @@ extern BOOL GetFileName31W( OPENFILENAMEW *lpofn, UINT dlgType );
+ #define ONOPEN_OPEN   2
+ #define ONOPEN_SEARCH 3
+ 
++/* Host desktop (native) file dialogs */
++enum native_dlg_mode
++{
++    NATIVE_DLG_OPEN,
++    NATIVE_DLG_SAVE,
++    NATIVE_DLG_FOLDER,
++};
++
++struct native_filter
++{
++    const WCHAR *name;
++    const WCHAR *spec;  /* "*.png;*.jpg" */
++};
++
++struct native_dlg
++{
++    enum native_dlg_mode mode;
++    BOOL multiselect;
++    HWND owner;
++    const WCHAR *title;
++    const WCHAR *initial_dir;   /* DOS path */
++    const WCHAR *initial_name;  /* may contain a path, which overrides initial_dir */
++    const struct native_filter *filters;
++    UINT filter_count;
++    UINT filter_index;          /* 0-based; updated with the user's choice */
++    WCHAR **results;            /* DOS paths */
++    UINT result_count;
++};
++
++BOOL native_file_dialog_enabled(void);
++HRESULT native_file_dialog(struct native_dlg *dlg);
++void native_file_dialog_free(struct native_dlg *dlg);
++
+ #endif /* _WINE_DLL_CDLG_H */
+diff --git a/dlls/comdlg32/filedlg.c b/dlls/comdlg32/filedlg.c
+index 286b9f4..2994dd6 100644
+--- a/dlls/comdlg32/filedlg.c
++++ b/dlls/comdlg32/filedlg.c
+@@ -526,6 +526,166 @@ static void init_filedlg_infoA(OPENFILENAMEA *ofn, FileOpenDlgInfos *info)
+     free(ofnW.lpstrFile);
+ }
+ 
++/* length of the first count characters of str once converted to the caller's character set */
++static UINT native_result_len(const WCHAR *str, UINT count, BOOL unicode)
++{
++    if (unicode || !count) return count;
++    return WideCharToMultiByte(CP_ACP, 0, str, count, NULL, 0, NULL, NULL);
++}
++
++/***********************************************************************
++ *      GetFileNameNative
++ *
++ * Shows the host desktop's file dialog instead of the builtin one.
++ * Returns -1 when the builtin dialog has to be used.
++ */
++static int GetFileNameNative(FileOpenDlgInfos *info, BOOL save)
++{
++    OPENFILENAMEW *ofn = info->ofnInfos;
++    struct native_filter *filters = NULL;
++    struct native_dlg dlg = { 0 };
++    WCHAR *buffer, *pos, *name;
++    UINT count = 0, i, len, dir_len, size;
++    const WCHAR *p;
++    HRESULT hr;
++
++    /* custom templates add controls that a native dialog cannot show */
++    if (ofn->Flags & (OFN_ENABLETEMPLATE | OFN_ENABLETEMPLATEHANDLE)) return -1;
++    if (!native_file_dialog_enabled()) return -1;
++
++    if (info->filter)
++    {
++        for (p = info->filter; *p; p += lstrlenW(p) + 1) count++;
++        count /= 2;
++        filters = calloc(count + 1, sizeof(*filters));
++        for (i = 0, p = info->filter; i < count; i++)
++        {
++            filters[i].name = p;
++            p += lstrlenW(p) + 1;
++            filters[i].spec = p;
++            p += lstrlenW(p) + 1;
++        }
++    }
++
++    dlg.mode = save ? NATIVE_DLG_SAVE : NATIVE_DLG_OPEN;
++    dlg.multiselect = !save && (ofn->Flags & OFN_ALLOWMULTISELECT);
++    dlg.owner = ofn->hwndOwner;
++    dlg.title = info->title;
++    dlg.initial_dir = info->initdir;
++    dlg.initial_name = info->filename;
++    dlg.filters = filters;
++    dlg.filter_count = count;
++    dlg.filter_index = (ofn->nFilterIndex && ofn->nFilterIndex <= count) ? ofn->nFilterIndex - 1 : 0;
++
++    hr = native_file_dialog(&dlg);
++    if (hr != S_OK)
++    {
++        free(filters);
++        return FAILED(hr) ? -1 : FALSE;
++    }
++
++    if (count) ofn->nFilterIndex = dlg.filter_index + 1;
++
++    /* add the default extension to a saved file name that has none */
++    if (save && info->defext && !*PathFindExtensionW(dlg.results[0]))
++    {
++        WCHAR ext[MAX_PATH] = L"", *end;
++
++        if (count && filters[dlg.filter_index].spec)
++        {
++            lstrcpynW(ext, filters[dlg.filter_index].spec, ARRAY_SIZE(ext));
++            if ((end = wcschr(ext, ';'))) *end = 0;
++            lstrcpynW(ext, PathFindExtensionW(ext), ARRAY_SIZE(ext));
++            if (wcschr(ext, '*') || wcschr(ext, '?')) ext[0] = 0;
++        }
++        if (!ext[0] && info->defext[0])
++        {
++            ext[0] = '.';
++            lstrcpynW(ext + 1, info->defext, ARRAY_SIZE(ext) - 1);
++        }
++        if (ext[0])
++        {
++            len = lstrlenW(dlg.results[0]) + lstrlenW(ext) + 1;
++            dlg.results[0] = realloc(dlg.results[0], len * sizeof(WCHAR));
++            lstrcatW(dlg.results[0], ext);
++        }
++    }
++
++    /* the directory part, without the trailing backslash unless it is a root */
++    name = PathFindFileNameW(dlg.results[0]);
++    dir_len = name - dlg.results[0];
++    if (dir_len > 3 || (dir_len && dlg.results[0][dir_len - 2] != ':')) dir_len--;
++
++    if (dlg.result_count > 1)
++    {
++        /* "dir\0file1\0file2\0\0" */
++        size = dir_len + 2;
++        for (i = 0; i < dlg.result_count; i++) size += lstrlenW(PathFindFileNameW(dlg.results[i])) + 1;
++        buffer = calloc(size, sizeof(WCHAR));
++        memcpy(buffer, dlg.results[0], dir_len * sizeof(WCHAR));
++        pos = buffer + dir_len + 1;
++        for (i = 0; i < dlg.result_count; i++)
++        {
++            lstrcpyW(pos, PathFindFileNameW(dlg.results[i]));
++            pos += lstrlenW(pos) + 1;
++        }
++    }
++    else
++    {
++        size = lstrlenW(dlg.results[0]) + 2;
++        buffer = calloc(size, sizeof(WCHAR));
++        lstrcpyW(buffer, dlg.results[0]);
++        if (!(ofn->Flags & OFN_ALLOWMULTISELECT)) size--;
++    }
++
++    len = native_result_len(buffer, size, info->unicode);
++    if (!ofn->lpstrFile || len > ofn->nMaxFile)
++    {
++        if (ofn->lpstrFile && ofn->nMaxFile >= 2) *(WORD *)ofn->lpstrFile = len;
++        COMDLG32_SetCommDlgExtendedError(FNERR_BUFFERTOOSMALL);
++        free(buffer);
++        free(filters);
++        native_file_dialog_free(&dlg);
++        return FALSE;
++    }
++
++    if (info->unicode)
++        memcpy(ofn->lpstrFile, buffer, size * sizeof(WCHAR));
++    else
++        WideCharToMultiByte(CP_ACP, 0, buffer, size, (char *)ofn->lpstrFile, ofn->nMaxFile, NULL, NULL);
++
++    if (dlg.result_count > 1)
++    {
++        ofn->nFileOffset = native_result_len(buffer, dir_len + 1, info->unicode);
++        ofn->nFileExtension = 0;
++    }
++    else
++    {
++        const WCHAR *ext = PathFindExtensionW(buffer);
++
++        ofn->nFileOffset = native_result_len(buffer, name - dlg.results[0], info->unicode);
++        ofn->nFileExtension = *ext ? native_result_len(buffer, ext - buffer + 1, info->unicode) : 0;
++
++        if (ofn->lpstrFileTitle)
++        {
++            if (info->unicode)
++                lstrcpynW(ofn->lpstrFileTitle, buffer + (name - dlg.results[0]), ofn->nMaxFileTitle);
++            else
++                WideCharToMultiByte(CP_ACP, 0, buffer + (name - dlg.results[0]), -1,
++                                    (char *)ofn->lpstrFileTitle, ofn->nMaxFileTitle, NULL, NULL);
++        }
++    }
++
++    /* like the builtin dialog, change to the selected directory (restored for OFN_NOCHANGEDIR) */
++    buffer[dir_len] = 0;
++    SetCurrentDirectoryW(buffer);
++
++    free(buffer);
++    free(filters);
++    native_file_dialog_free(&dlg);
++    return TRUE;
++}
++
+ /***********************************************************************
+  *      GetFileDialog95
+  *
+@@ -547,11 +707,15 @@ static BOOL GetFileDialog95(FileOpenDlgInfos *info, UINT dlg_type)
+     switch (dlg_type)
+     {
+     case OPEN_DIALOG:
+-        ret = GetFileName95(info);
++        if ((ret = GetFileNameNative(info, FALSE)) == -1)
++            ret = GetFileName95(info);
+         break;
+     case SAVE_DIALOG:
+-        info->DlgInfos.dwDlgProp |= FODPROP_SAVEDLG;
+-        ret = GetFileName95(info);
++        if ((ret = GetFileNameNative(info, TRUE)) == -1)
++        {
++            info->DlgInfos.dwDlgProp |= FODPROP_SAVEDLG;
++            ret = GetFileName95(info);
++        }
+         break;
+     default:
+         ret = FALSE;
+diff --git a/dlls/comdlg32/itemdlg.c b/dlls/comdlg32/itemdlg.c
+index d8c64a2..dbca6aa 100644
+--- a/dlls/comdlg32/itemdlg.c
++++ b/dlls/comdlg32/itemdlg.c
+@@ -118,6 +118,7 @@ typedef struct FileDialogImpl {
+     IShellItem *psi_defaultfolder;
+     IShellItem *psi_setfolder;
+     IShellItem *psi_folder;
++    BOOL defaultfolder_set;
+ 
+     HWND dlg_hwnd;
+     IExplorerBrowser *peb;
+@@ -2369,6 +2370,170 @@ static INT_PTR CALLBACK itemdlg_dlgproc(HWND hwnd, UINT umessage, WPARAM wparam,
+     return FALSE;
+ }
+ 
++static HRESULT set_native_results(FileDialogImpl *This, struct native_dlg *dlg)
++{
++    LPITEMIDLIST *pidla;
++    IShellFolder *psf_desktop;
++    WCHAR *dir;
++    HRESULT hr;
++    UINT i;
++
++    /* add the extension of the current filter, or the default one, to a saved file name without one */
++    if (This->dlg_type == ITEMDLG_TYPE_SAVE && !(This->options & FOS_PICKFOLDERS))
++    {
++        WCHAR extbuf[MAX_PATH], *newext = NULL, *ext = PathFindExtensionW(dlg->results[0]);
++
++        if (This->current_filter)
++            newext = get_first_ext_from_spec(extbuf, This->current_filter);
++        if (!newext && This->default_ext)
++        {
++            lstrcpyW(extbuf, L".");
++            lstrcpynW(extbuf + 1, This->default_ext, ARRAY_SIZE(extbuf) - 1);
++            newext = extbuf;
++        }
++        if (newext && (!*ext || ((This->options & FOS_STRICTFILETYPES) && lstrcmpiW(ext, newext))))
++        {
++            UINT len = lstrlenW(dlg->results[0]) + lstrlenW(newext) + 1;
++
++            dlg->results[0] = realloc(dlg->results[0], len * sizeof(WCHAR));
++            lstrcatW(dlg->results[0], newext);
++        }
++    }
++
++    hr = SHGetDesktopFolder(&psf_desktop);
++    if (FAILED(hr)) return hr;
++
++    pidla = calloc(dlg->result_count, sizeof(*pidla));
++    for (i = 0; i < dlg->result_count; i++)
++    {
++        /* files to be saved may not exist yet */
++        if (FAILED(SHParseDisplayName(dlg->results[i], NULL, &pidla[i], 0, NULL)))
++            pidla[i] = SHSimpleIDListFromPath(dlg->results[i]);
++    }
++
++    if (This->psia_results)
++    {
++        IShellItemArray_Release(This->psia_results);
++        This->psia_results = NULL;
++    }
++    hr = SHCreateShellItemArray(NULL, psf_desktop, dlg->result_count, (PCUITEMID_CHILD_ARRAY)pidla,
++                                &This->psia_results);
++
++    for (i = 0; i < dlg->result_count; i++) ILFree(pidla[i]);
++    free(pidla);
++    IShellFolder_Release(psf_desktop);
++    if (FAILED(hr)) return hr;
++
++    /* GetFolder() returns the folder the selection was made in */
++    if ((dir = wcsdup(dlg->results[0])))
++    {
++        IShellItem *psi;
++
++        PathRemoveFileSpecW(dir);
++        if (SUCCEEDED(SHCreateItemFromParsingName(dir, NULL, &IID_IShellItem, (void **)&psi)))
++        {
++            if (This->psi_folder) IShellItem_Release(This->psi_folder);
++            This->psi_folder = psi;
++        }
++        free(dir);
++    }
++    return S_OK;
++}
++
++/* Shows the host desktop's file dialog. Returns E_NOTIMPL when the builtin dialog has to be used. */
++static HRESULT show_native_dialog(FileDialogImpl *This, HWND parent)
++{
++    struct native_filter *filters = NULL;
++    struct native_dlg dlg = { 0 };
++    WCHAR *initial_dir = NULL;
++    IShellItem *folder;
++    HRESULT hr;
++    UINT i;
++
++    /* custom controls cannot be added to a native dialog */
++    if (!list_empty(&This->cctrls) || !native_file_dialog_enabled())
++        return E_NOTIMPL;
++    if (This->dlg_hwnd)
++        return E_UNEXPECTED;
++
++    /* without a folder set by the application, let the native dialog pick its usual one */
++    folder = This->psi_setfolder;
++    if (!folder && This->defaultfolder_set) folder = This->psi_defaultfolder;
++    if (folder && FAILED(IShellItem_GetDisplayName(folder, SIGDN_FILESYSPATH, &initial_dir)))
++        initial_dir = NULL;
++
++    if (This->filterspec_count)
++    {
++        filters = calloc(This->filterspec_count, sizeof(*filters));
++        for (i = 0; i < This->filterspec_count; i++)
++        {
++            filters[i].name = This->filterspecs[i].pszName;
++            filters[i].spec = This->filterspecs[i].pszSpec;
++        }
++    }
++
++    if (This->options & FOS_PICKFOLDERS)
++        dlg.mode = NATIVE_DLG_FOLDER;
++    else
++        dlg.mode = This->dlg_type == ITEMDLG_TYPE_SAVE ? NATIVE_DLG_SAVE : NATIVE_DLG_OPEN;
++    dlg.multiselect = (This->options & FOS_ALLOWMULTISELECT) != 0;
++    dlg.owner = parent;
++    dlg.title = This->custom_title;
++    dlg.initial_dir = initial_dir;
++    dlg.initial_name = This->set_filename;
++    dlg.filters = filters;
++    dlg.filter_count = This->filterspec_count;
++    dlg.filter_index = This->filetypeindex;
++
++    if (!GetCurrentActCtx(&This->user_actctx))
++        This->user_actctx = INVALID_HANDLE_VALUE;
++
++    for (;;)
++    {
++        hr = native_file_dialog(&dlg);
++        if (FAILED(hr))
++        {
++            hr = E_NOTIMPL;
++            break;
++        }
++        if (hr == S_FALSE)
++        {
++            hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
++            break;
++        }
++
++        if (This->filterspec_count && dlg.filter_index != This->filetypeindex)
++        {
++            This->filetypeindex = dlg.filter_index;
++            set_current_filter(This, This->filterspecs[This->filetypeindex].pszSpec);
++            events_OnTypeChange(This);
++        }
++
++        hr = set_native_results(This, &dlg);
++        native_file_dialog_free(&dlg);
++        if (FAILED(hr))
++            break;
++
++        /* an event handler may reject the selection, then ask again */
++        if (events_OnFileOk(This) == S_OK)
++            break;
++        IShellItemArray_Release(This->psia_results);
++        This->psia_results = NULL;
++    }
++
++    if (This->user_actctx != INVALID_HANDLE_VALUE)
++    {
++        ReleaseActCtx(This->user_actctx);
++        This->user_actctx = INVALID_HANDLE_VALUE;
++    }
++    native_file_dialog_free(&dlg);
++    CoTaskMemFree(initial_dir);
++    free(filters);
++
++    TRACE("Returning 0x%08lx\n", hr);
++    return hr;
++}
++
+ static HRESULT create_dialog(FileDialogImpl *This, HWND parent)
+ {
+     ULONG_PTR ctx_cookie = 0;
+@@ -2527,10 +2692,13 @@ static ULONG WINAPI IFileDialog2_fnRelease(IFileDialog2 *iface)
+ static HRESULT WINAPI IFileDialog2_fnShow(IFileDialog2 *iface, HWND hwndOwner)
+ {
+     FileDialogImpl *This = impl_from_IFileDialog2(iface);
++    HRESULT hr;
+     TRACE("%p (%p)\n", iface, hwndOwner);
+ 
+     This->opendropdown_has_selection = FALSE;
+ 
++    if ((hr = show_native_dialog(This, hwndOwner)) != E_NOTIMPL)
++        return hr;
+     return create_dialog(This, hwndOwner);
+ }
+ 
+@@ -2711,6 +2879,7 @@ static HRESULT WINAPI IFileDialog2_fnSetDefaultFolder(IFileDialog2 *iface, IShel
+         IShellItem_Release(This->psi_defaultfolder);
+ 
+     This->psi_defaultfolder = psi;
++    This->defaultfolder_set = TRUE;
+ 
+     if(This->psi_defaultfolder)
+         IShellItem_AddRef(This->psi_defaultfolder);
+diff --git a/dlls/comdlg32/nativedlg.c b/dlls/comdlg32/nativedlg.c
+new file mode 100755
+index 0000000..bad3fe6
+--- /dev/null
++++ b/dlls/comdlg32/nativedlg.c
+@@ -0,0 +1,459 @@
++/*
++ * Host desktop (native) file dialogs
++ *
++ * Runs the wine-native-filedialog helper on the Unix side, which shows the
++ * desktop's own file chooser (xdg-desktop-portal, kdialog or zenity).
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <stdio.h>
++#include <string.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "winnls.h"
++#include "wingdi.h"
++#include "winuser.h"
++#include "winreg.h"
++#include "commdlg.h"
++#include "cdlg.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(commdlg);
++WINE_DECLARE_DEBUG_CHANNEL(winediag);
++
++#define HELPER_NAME "wine-native-filedialog"
++
++/* helper exit codes */
++#define HELPER_OK          0
++#define HELPER_CANCELLED   1
++#define HELPER_UNAVAILABLE 2
++
++static BOOL helper_missing;
++
++static char * (CDECL *pwine_get_unix_file_name)(const WCHAR *);
++static WCHAR * (CDECL *pwine_get_dos_file_name)(const char *);
++
++static BOOL is_disabled_value(const WCHAR *value)
++{
++    return value[0] && wcschr(L"0nNfF", value[0]);
++}
++
++BOOL native_file_dialog_enabled(void)
++{
++    WCHAR buf[16];
++    DWORD len = sizeof(buf), type;
++    BOOL ret = TRUE;
++    HKEY key;
++
++    if (helper_missing) return FALSE;
++
++    if (GetEnvironmentVariableW(L"WINE_NATIVE_FILEDIALOG", buf, ARRAY_SIZE(buf)))
++        return !is_disabled_value(buf);
++
++    if (!RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Wine\\NativeFileDialog", 0, KEY_READ, &key))
++    {
++        if (!RegQueryValueExW(key, L"Enabled", NULL, &type, (BYTE *)buf, &len) && type == REG_SZ)
++            ret = !is_disabled_value(buf);
++        RegCloseKey(key);
++    }
++    return ret;
++}
++
++static BOOL init_path_functions(void)
++{
++    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
++
++    if (!pwine_get_unix_file_name)
++    {
++        pwine_get_unix_file_name = (void *)GetProcAddress(kernel32, "wine_get_unix_file_name");
++        pwine_get_dos_file_name = (void *)GetProcAddress(kernel32, "wine_get_dos_file_name");
++    }
++    return pwine_get_unix_file_name && pwine_get_dos_file_name;
++}
++
++static char *strdup_utf8(const WCHAR *str)
++{
++    int len = WideCharToMultiByte(CP_UTF8, 0, str, -1, NULL, 0, NULL, NULL);
++    char *ret = malloc(len);
++
++    if (ret) WideCharToMultiByte(CP_UTF8, 0, str, -1, ret, len, NULL, NULL);
++    return ret;
++}
++
++/* Unix path of a DOS path, as a malloc'ed string. */
++static char *unix_path(const WCHAR *dos)
++{
++    char *heap, *ret = NULL;
++
++    if (!dos || !dos[0]) return NULL;
++    if ((heap = pwine_get_unix_file_name(dos)))
++    {
++        ret = strdup(heap);
++        HeapFree(GetProcessHeap(), 0, heap);
++    }
++    return ret;
++}
++
++struct argv_builder
++{
++    char **argv;
++    unsigned int count, size;
++};
++
++static void add_arg(struct argv_builder *args, char *arg)
++{
++    if (!arg) return;
++    if (args->count + 2 > args->size)
++    {
++        args->size = max(16, args->size * 2);
++        args->argv = realloc(args->argv, args->size * sizeof(*args->argv));
++    }
++    args->argv[args->count++] = arg;
++    args->argv[args->count] = NULL;
++}
++
++static void add_arg_str(struct argv_builder *args, const char *arg)
++{
++    add_arg(args, strdup(arg));
++}
++
++static void free_args(struct argv_builder *args)
++{
++    unsigned int i;
++
++    for (i = 0; i < args->count; i++) free(args->argv[i]);
++    free(args->argv);
++}
++
++/* X11 window of the dialog owner, so that the native dialog is placed on top of it. */
++static ULONG_PTR get_x11_window(HWND owner)
++{
++    if (!owner) return 0;
++    return (ULONG_PTR)GetPropW(GetAncestor(owner, GA_ROOT), L"__wine_x11_whole_window");
++}
++
++struct spawn_params
++{
++    char **argv;
++    NTSTATUS status;
++};
++
++static DWORD WINAPI spawn_thread(void *arg)
++{
++    struct spawn_params *params = arg;
++
++    params->status = __wine_unix_spawnvp(params->argv, TRUE);
++    return 0;
++}
++
++/* Wait for the helper, keeping the calling thread's windows responsive. */
++static NTSTATUS run_helper(char **argv)
++{
++    struct spawn_params params = { argv, 0 };
++    BOOL quit = FALSE;
++    WPARAM quit_code = 0;
++    HANDLE thread;
++    MSG msg;
++
++    if (!(thread = CreateThread(NULL, 0, spawn_thread, &params, 0, NULL)))
++        return __wine_unix_spawnvp(argv, TRUE);
++
++    while (MsgWaitForMultipleObjects(1, &thread, FALSE, INFINITE, QS_ALLINPUT) == WAIT_OBJECT_0 + 1)
++    {
++        while (PeekMessageW(&msg, 0, 0, 0, PM_REMOVE))
++        {
++            if (msg.message == WM_QUIT)
++            {
++                quit = TRUE;
++                quit_code = msg.wParam;
++                continue;
++            }
++            TranslateMessage(&msg);
++            DispatchMessageW(&msg);
++        }
++    }
++    CloseHandle(thread);
++
++    if (quit) PostQuitMessage(quit_code);
++    return params.status;
++}
++
++/* path of the helper that could be started, used again to reactivate the owner */
++static char *helper_path;
++
++static NTSTATUS spawn_helper(struct argv_builder *args)
++{
++    char *override = NULL, *loader = NULL, *bindir = NULL, *candidates[4];
++    unsigned int i, count = 0;
++    WCHAR buf[MAX_PATH];
++    NTSTATUS status = STATUS_OBJECT_NAME_NOT_FOUND;
++
++    /* explicit override, then next to the wine loader, then the bin/ directory of the
++     * Wine installation (the loader lives in <prefix>/lib/wine/<arch>-unix), then $PATH */
++    if (GetEnvironmentVariableW(L"WINE_NATIVE_FILEDIALOG_HELPER", buf, ARRAY_SIZE(buf)) && buf[0])
++        candidates[count++] = override = strdup_utf8(buf);
++    /* WINELOADER is exposed to Windows programs as a DOS path */
++    if (GetEnvironmentVariableW(L"WINELOADER", buf, ARRAY_SIZE(buf)) && buf[0])
++    {
++        char *unix_loader = unix_path(buf), *slash;
++
++        if (unix_loader && (slash = strrchr(unix_loader, '/')))
++        {
++            *slash = 0;
++            loader = malloc(strlen(unix_loader) + strlen(HELPER_NAME) + 2);
++            sprintf(loader, "%s/%s", unix_loader, HELPER_NAME);
++            candidates[count++] = loader;
++            bindir = malloc(strlen(unix_loader) + strlen(HELPER_NAME) + 16);
++            sprintf(bindir, "%s/../../../bin/%s", unix_loader, HELPER_NAME);
++            candidates[count++] = bindir;
++        }
++        free(unix_loader);
++    }
++    candidates[count++] = (char *)HELPER_NAME;
++
++    for (i = 0; i < count; i++)
++    {
++        args->argv[0] = candidates[i];
++        TRACE("trying %s\n", debugstr_a(candidates[i]));
++        status = run_helper(args->argv);
++        /* exec failures are reported as NT status codes, exit codes are small */
++        if ((ULONG)status < 0x100)
++        {
++            if (!helper_path) helper_path = strdup(candidates[i]);
++            break;
++        }
++    }
++    args->argv[0] = NULL;
++
++    free(override);
++    free(loader);
++    free(bindir);
++    return status;
++}
++
++/* Give the focus back to the window that was active before the native dialog.
++ *
++ * When the dialog closes, the window manager offers the focus to the owner while it
++ * is still disabled, and winex11 turns it down. Once the owner is enabled again, ask
++ * the window manager to activate it like a pager would, so that focus stealing
++ * prevention does not get in the way. */
++static void restore_owner(HWND owner, ULONG_PTR x11_window)
++{
++    if (!owner) return;
++
++    if (x11_window && helper_path)
++    {
++        char xid[32], *argv[] = { helper_path, (char *)"--activate", xid, NULL };
++
++        sprintf(xid, "0x%Ix", x11_window);
++        __wine_unix_spawnvp(argv, FALSE);
++    }
++    SetForegroundWindow(owner);
++}
++
++static void add_initial_location(struct argv_builder *args, const WCHAR *dir, const WCHAR *name)
++{
++    WCHAR *path = NULL;
++    const WCHAR *p;
++
++    /* a file name containing a path overrides the initial directory */
++    if (name && name[0] && (p = wcsrchr(name, '\\')))
++    {
++        path = wcsdup(name);
++        path[p - name] = 0;
++        if (p == name + 2 && name[1] == ':') path[2] = '\\', path[3] = 0;
++        dir = path;
++        name = p + 1;
++    }
++
++    if (dir && dir[0])
++    {
++        char *unix_dir = unix_path(dir);
++
++        if (unix_dir)
++        {
++            add_arg_str(args, "--dir");
++            add_arg(args, unix_dir);
++        }
++    }
++    if (name && name[0] && !wcschr(name, '*') && !wcschr(name, '?'))
++    {
++        add_arg_str(args, "--name");
++        add_arg(args, strdup_utf8(name));
++    }
++    free(path);
++}
++
++static HRESULT read_results(struct native_dlg *dlg, const WCHAR *file)
++{
++    char *data, *line, *next;
++    HANDLE handle;
++    DWORD size, read;
++    UINT count = 0;
++
++    handle = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                         NULL, OPEN_EXISTING, 0, NULL);
++    if (handle == INVALID_HANDLE_VALUE) return E_FAIL;
++    size = GetFileSize(handle, NULL);
++    if (size == INVALID_FILE_SIZE || !(data = malloc(size + 1)))
++    {
++        CloseHandle(handle);
++        return E_FAIL;
++    }
++    ReadFile(handle, data, size, &read, NULL);
++    CloseHandle(handle);
++    data[read] = 0;
++
++    dlg->results = calloc(read / 6 + 1, sizeof(*dlg->results));
++    for (line = data; line && *line; line = next)
++    {
++        if ((next = strchr(line, '\n'))) *next++ = 0;
++
++        if (!strncmp(line, "filter ", 7))
++        {
++            int index = atoi(line + 7);
++            if (index >= 0 && index < dlg->filter_count) dlg->filter_index = index;
++        }
++        else if (!strncmp(line, "path ", 5) && line[5] == '/')
++        {
++            WCHAR *dos = pwine_get_dos_file_name(line + 5);
++
++            if (!dos) continue;
++            dlg->results[count++] = wcsdup(dos);
++            HeapFree(GetProcessHeap(), 0, dos);
++        }
++    }
++    free(data);
++    dlg->result_count = count;
++
++    TRACE("got %u result(s), filter %u\n", count, dlg->filter_index);
++    return count ? S_OK : S_FALSE;
++}
++
++/***********************************************************************
++ *      native_file_dialog
++ *
++ * Returns S_OK when the user picked something, S_FALSE when cancelled and an
++ * error when the native dialog is not available (the caller then falls back
++ * to Wine's own dialog).
++ */
++HRESULT native_file_dialog(struct native_dlg *dlg)
++{
++    static const char *modes[] = { "open", "save", "dir" };
++    struct argv_builder args = { 0 };
++    WCHAR temp_dir[MAX_PATH], temp_file[MAX_PATH];
++    ULONG_PTR x11_window;
++    BOOL reenable;
++    HWND active;
++    char buf[32];
++    NTSTATUS status;
++    HRESULT hr;
++    UINT i;
++
++    dlg->results = NULL;
++    dlg->result_count = 0;
++
++    if (!init_path_functions()) return E_NOTIMPL;
++    if (!GetTempPathW(ARRAY_SIZE(temp_dir), temp_dir) ||
++        !GetTempFileNameW(temp_dir, L"nfd", 0, temp_file))
++        return E_FAIL;
++
++    add_arg_str(&args, "");  /* argv[0], filled in by spawn_helper */
++    add_arg_str(&args, "--mode");
++    add_arg_str(&args, modes[dlg->mode]);
++    if (dlg->multiselect && dlg->mode == NATIVE_DLG_OPEN) add_arg_str(&args, "--multiple");
++    if (dlg->title && dlg->title[0])
++    {
++        add_arg_str(&args, "--title");
++        add_arg(&args, strdup_utf8(dlg->title));
++    }
++    add_initial_location(&args, dlg->initial_dir, dlg->initial_name);
++    if (dlg->mode != NATIVE_DLG_FOLDER)
++    {
++        for (i = 0; i < dlg->filter_count; i++)
++        {
++            if (!dlg->filters[i].spec || !dlg->filters[i].spec[0]) continue;
++            add_arg_str(&args, "--filter");
++            add_arg(&args, strdup_utf8(dlg->filters[i].name ? dlg->filters[i].name : dlg->filters[i].spec));
++            add_arg(&args, strdup_utf8(dlg->filters[i].spec));
++        }
++        sprintf(buf, "%u", dlg->filter_index);
++        add_arg_str(&args, "--filter-index");
++        add_arg_str(&args, buf);
++    }
++    /* window to give the focus back to; without an owner it is not disabled though */
++    active = dlg->owner ? dlg->owner : GetActiveWindow();
++    x11_window = get_x11_window(active);
++    sprintf(buf, "0x%Ix", x11_window);
++    add_arg_str(&args, "--parent");
++    add_arg_str(&args, buf);
++    add_arg_str(&args, "--output");
++    add_arg(&args, unix_path(temp_file));
++
++    /* keep the owner disabled while the dialog is shown, like a regular modal dialog */
++    reenable = dlg->owner && IsWindowEnabled(dlg->owner);
++    if (reenable) EnableWindow(dlg->owner, FALSE);
++
++    free(args.argv[0]);
++    status = spawn_helper(&args);
++    free_args(&args);
++
++    if (reenable) EnableWindow(dlg->owner, TRUE);
++    restore_owner(active, x11_window);
++
++    switch (status)
++    {
++    case HELPER_OK:
++        hr = read_results(dlg, temp_file);
++        break;
++    case HELPER_CANCELLED:
++        hr = S_FALSE;
++        break;
++    case HELPER_UNAVAILABLE:
++        WARN("no native file dialog backend available, using the builtin dialog\n");
++        hr = E_NOTIMPL;
++        break;
++    default:
++        if ((ULONG)status >= 0x100)
++        {
++            ERR_(winediag)("%s not found, using the builtin file dialog\n", HELPER_NAME);
++            helper_missing = TRUE;
++        }
++        else WARN("helper failed with exit code %lu\n", status);
++        hr = E_FAIL;
++        break;
++    }
++
++    DeleteFileW(temp_file);
++    return hr;
++}
++
++void native_file_dialog_free(struct native_dlg *dlg)
++{
++    UINT i;
++
++    for (i = 0; i < dlg->result_count; i++) free(dlg->results[i]);
++    free(dlg->results);
++    dlg->results = NULL;
++    dlg->result_count = 0;
++}

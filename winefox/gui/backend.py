@@ -326,7 +326,9 @@ class Backend(QObject):
             d.update(playTime=float(used.get(a.id, {}).get("time", 0)), lastRun=float(used.get(a.id, {}).get("last", 0)),
                      coverUrl=QUrl.fromLocalFile(str(paths.expand(a.cover))).toString()
                      if a.cover and paths.expand(a.cover).is_file() else "")
+            kind, project = unreal.app_kind(self.store, a)
             d.update(iconUrl=self._icon_url(a, prefix),
+                     unreal=kind, projectPath=str(project) if project else "",
                      prefixName=prefix.name if prefix else tr("missing prefix '%1'").replace("%1", a.prefix),
                      env=_env_text(a.env),
                      running=a.id in self._running_ids,
@@ -485,6 +487,15 @@ class Backend(QObject):
 
             def find():
                 exe = launch.to_unix(paths.expand(prefix.path), app.exe) if app.exe else None
+                if exe and exe.suffix.lower() == ".uproject" and not app.icon:
+                    # a project has the icon of the editor that opens it
+                    try:
+                        found = unreal.engines(self.store)
+                        engine = unreal.default_engine(self.store, exe, found)
+                    except unreal.ProjectError:
+                        engine = None
+                    if engine:
+                        exe = launch.to_unix(paths.expand(engine.prefix.path), engine.app.exe)
                 path = icons.resolve(app.icon, exe)
                 self._icons[key] = QUrl.fromLocalFile(str(path)).toString() if path else ""
                 self._icon_jobs.discard(key)
@@ -606,10 +617,38 @@ class Backend(QObject):
         self._display_ok.add(app_id)
         self.runApp(app_id)
 
+    @Slot(str, str)
+    def openProjectWindow(self, app_id, path=""):
+        """The project window (open, build, rebuild, switch the engine), as for a .uproject opened
+        from the file manager: for an application that is a project, or an Unreal Editor (its
+        project, else path, chosen in the list). The editor's engine is preselected."""
+        app = self.store.apps.get(app_id)
+        if not app:
+            return
+        kind, project = unreal.app_kind(self.store, app)
+        if path:
+            project = Path(path)
+        if not project:
+            return
+        env = wine.host_env()
+        engine = unreal.engine_of(self.store, app) if kind == "editor" else None
+        if engine:
+            env["WINEFOX_PROJECT_ENGINE"] = engine.app.id
+        if kind == "project":
+            usage.record(app_id)
+            self._apps_changed()
+        # a window of its own, as the file manager opens it (it closes when the work is started)
+        subprocess.Popen([*desktop.launcher(), "open", str(project)], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, env=env)
+
     @Slot(str)
     def runApp(self, app_id, diagnostic=False, another=False):
         app = self.store.apps.get(app_id)
         if not app:
+            return
+        # a project is opened as from the file manager: the window asks the engine, or builds it
+        if unreal.app_kind(self.store, app)[0] == "project":
+            self.openProjectWindow(app_id)
             return
         # Wine has one display driver per prefix, the one its desktop started with: an
         # application asking for the other one gets it anyway, so say so first
@@ -980,7 +1019,9 @@ class Backend(QObject):
             return {"name": project.stem, "folder": str(project.parent), "error": str(e), "engines": []}
         found = unreal.engines(self.store)
         own = unreal.matching(project, found)
-        chosen = unreal.default_engine(self.store, project, found)
+        # opened from an Unreal Editor's row in the list: that editor's engine first
+        hint = os.environ.get("WINEFOX_PROJECT_ENGINE", "")
+        chosen = next((e for e in found if e.app.id == hint), None) or unreal.default_engine(self.store, project, found)
         return {"name": project.stem, "folder": str(project.parent), "error": "",
                 "association": wanted, "own": own.app.id if own else "",
                 "selected": chosen.app.id if chosen else "",

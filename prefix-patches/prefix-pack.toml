@@ -1,0 +1,36 @@
+# The patch pack for prefixes that build-pack.sh makes (prefix-patches/work/<version>/prefix-pack) from the
+# patches in prefix-patches/<version>/patches: Windows modules of Wine (PE) only. Wine Fox's AppImage
+# carries it and puts its parts into one prefix (Tools, Patches), leaving the build as it is.
+# build-pack.sh builds the modules the parts list (dlls/<name>/ for .dll, programs/<name>/ for
+# .exe) and adds made_for.
+# Patches to Wine's Unix modules (win32u, the display drivers, ntdll) cannot go into a prefix:
+# they are in the Wine-Fx repository and in the build itself.
+id = "wine-fox-fixes"
+name = "Wine Fox fixes"
+description = "Fixes for Windows programs under Wine, made while running Unreal Engine and its tools on Linux."
+
+[[parts]]
+id = "dialogs"
+title = "System file dialogs"
+description = "Open, Save and Select Folder windows are your desktop's own (KDE or GNOME) instead of Wine's: with your bookmarks, recent folders and Linux paths. When the window closes, the program gets the focus back."
+files = ["lib/wine/x86_64-windows/comdlg32.dll", "lib/wine/i386-windows/comdlg32.dll", "bin/wine-native-filedialog"]
+executable = ["bin/wine-native-filedialog"]
+env = { WINE_NATIVE_FILEDIALOG_HELPER = "bin/wine-native-filedialog" }
+
+[[parts]]
+id = "dnd"
+title = "Dragging files into programs"
+description = "Files dragged from the Linux file manager reach programs that are slow to take them, such as Unreal Engine. Tooltips of programs no longer show up over other applications."
+files = ["lib/wine/x86_64-windows/user32.dll", "lib/wine/i386-windows/user32.dll"]
+
+[[parts]]
+id = "cmd"
+title = "Working .bat scripts"
+description = "Some .bat scripts, such as the Unreal Engine build scripts, ended at once without doing anything. Now they run as on Windows."
+files = ["lib/wine/x86_64-windows/cmd.exe", "lib/wine/i386-windows/cmd.exe"]
+
+[[parts]]
+id = "ole32"
+title = "Epic Games Launcher crash"
+description = "The new Epic Games Launcher closed with an error right after it started. Now it starts and works; other programs built the same way do too."
+files = ["lib/wine/x86_64-windows/ole32.dll", "lib/wine/i386-windows/ole32.dll"]
